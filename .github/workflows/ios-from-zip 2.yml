@@ -1,0 +1,119 @@
+name: "Build iOS from patch zip"
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: iloader-main
+    steps:
+      - uses: actions/checkout@v6
+
+      # Overlay the patched project on top of the checkout; nothing is committed.
+      - name: Unpack patched project
+        working-directory: .
+        run: |
+          test -f iloader-ios-patched.zip
+          unzip -q -o iloader-ios-patched.zip
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install tools
+        run: |
+          bun i --frozen-lockfile
+          brew install ldid dpkg
+
+      - name: Generate Xcode project
+        run: bunx tauri ios init --ci
+
+      # Xcode refuses to build without a development team, so remove every
+      # signing setting from the project and turn signing off. We fake-sign
+      # with ldid afterwards.
+      - name: Disable Xcode signing
+        run: |
+          python3 - <<'PY'
+          import glob, re
+          p = glob.glob("src-tauri/gen/apple/*.xcodeproj/project.pbxproj")[0]
+          s = open(p).read()
+          keys = ("CODE_SIGN_STYLE", "CODE_SIGN_IDENTITY", "DEVELOPMENT_TEAM",
+                  "PROVISIONING_PROFILE_SPECIFIER", "CODE_SIGNING_ALLOWED",
+                  "CODE_SIGNING_REQUIRED", "CODE_SIGN_ENTITLEMENTS")
+          lines = [l for l in s.split("\n") if not any(l.strip().startswith(k) for k in keys)]
+          s = "\n".join(lines)
+          s = s.replace("buildSettings = {",
+              "buildSettings = {\n\t\t\t\tCODE_SIGNING_ALLOWED = NO;\n\t\t\t\tCODE_SIGNING_REQUIRED = NO;\n\t\t\t\tCODE_SIGN_IDENTITY = \"\";")
+          open(p, "w").write(s)
+          print("patched", p, s.count("CODE_SIGNING_ALLOWED = NO"), "build configurations")
+          PY
+
+      - name: Build (aarch64, release)
+        continue-on-error: true
+        env:
+          CODE_SIGNING_ALLOWED: "NO"
+          CODE_SIGN_IDENTITY: ""
+        run: |
+          bunx tauri ios build --target aarch64 --ci \
+            --config src-tauri/ci.conf.json \
+            --export-method debugging -v 2>&1 | tee build.log
+
+      - name: Show build log tail
+        if: always()
+        run: |
+          echo "===== last 150 lines of build.log ====="
+          tail -n 150 build.log || true
+          echo "===== error lines ====="
+          grep -n -i "error" build.log | tail -n 40 || true
+          echo "===== all .app / .xcarchive found ====="
+          find . -name "*.app" -o -name "*.xcarchive" | head -n 30
+
+      - name: Locate .app
+        id: app
+        run: |
+          APP=$(find src-tauri/gen/apple "$HOME/Library/Developer/Xcode/DerivedData" -maxdepth 9 -name "*.app" -path "*iphoneos*" -not -path "*Intermediates*" 2>/dev/null | head -n1)
+          echo "Found: $APP"
+          test -n "$APP"
+          echo "path=$APP" >> "$GITHUB_OUTPUT"
+
+      - name: Fake-sign and package deb
+        run: |
+          APP="${{ steps.app.outputs.path }}"
+          NAME=$(basename "$APP")
+          BIN=$(/usr/libexec/PlistBuddy -c "Print CFBundleExecutable" "$APP/Info.plist")
+          ldid -Ssrc-tauri/entitlements.plist "$APP/$BIN"
+          mkdir -p pkg/DEBIAN pkg/var/jb/Applications
+          cp -R "$APP" "pkg/var/jb/Applications/$NAME"
+          cat > pkg/DEBIAN/control <<CTL
+          Package: com.awbiwkin.ipadloader
+          Name: iPadLoader
+          Version: 0.1.0
+          Architecture: iphoneos-arm64
+          Description: iloader fork that runs on a jailbroken iPhone (usbmuxd host)
+          Maintainer: Awbiwkin
+          Section: Utilities
+          Depends: usbmuxd
+          CTL
+          sed -i '' 's/^ *//' pkg/DEBIAN/control
+          cat > pkg/DEBIAN/postinst <<'PI'
+          #!/bin/sh
+          uicache -p /var/jb/Applications/*Loader.app 2>/dev/null || uicache -a
+          PI
+          sed -i '' 's/^ *//' pkg/DEBIAN/postinst
+          chmod 755 pkg/DEBIAN/postinst
+          dpkg-deb -Zgzip -b pkg ipadloader_0.1.0_iphoneos-arm64.deb
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ipadloader-ios
+          path: |
+            iloader-main/*.deb
+            iloader-main/build.log
